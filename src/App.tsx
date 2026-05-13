@@ -150,15 +150,37 @@ function timeNow() {
 }
 
 function NotifPanel({
-  notifs, status, unread, onEnable, onMarkAll, onClose
+  notifs, status, unread, fcmToken, onEnable, onMarkAll, onClose
 }: {
   notifs: Notif[]
   status: 'idle' | 'granted' | 'denied'
   unread: number
+  fcmToken: string | null
   onEnable: () => void
   onMarkAll: () => void
   onClose: () => void
 }) {
+  const [copied, setCopied] = useState(false)
+
+  const copyToken = () => {
+    if (!fcmToken) return
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(fcmToken).then(() => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 2000)
+      })
+    } else {
+      const el = document.createElement('textarea')
+      el.value = fcmToken
+      document.body.appendChild(el)
+      el.select()
+      document.execCommand('copy')
+      document.body.removeChild(el)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }
+  }
+
   return (
     <div className="notif-panel" role="dialog" aria-label="Notifications">
       <div className="notif-panel-header">
@@ -173,6 +195,21 @@ function NotifPanel({
         <div className="notif-permission-banner">
           <span>📣 Enable notifications to stay updated!</span>
           <button className="enable-btn" onClick={onEnable}>Enable</button>
+        </div>
+      )}
+
+      {status === 'granted' && (
+        <div className="notif-token-section">
+          <div className="notif-token-header">
+            <span>📱 FCM Token for this device</span>
+            <button className="notif-token-copy-btn" onClick={copyToken} aria-label="Copy FCM token">
+              {copied ? '✅ Copied' : '📋 Copy'}
+            </button>
+          </div>
+          {fcmToken
+            ? <code className="notif-token-value">{fcmToken}</code>
+            : <span className="notif-token-loading">⏳ Fetching token…</span>
+          }
         </div>
       )}
 
@@ -201,12 +238,13 @@ function NotifPanel({
 
 
 function SettingsPage({
-  user, notifStatus, fcmToken, onEnableNotif
+  user, notifStatus, fcmToken, onEnableNotif, onTestNotif
 }: {
   user: User
   notifStatus: 'idle' | 'granted' | 'denied'
   fcmToken: string | null
   onEnableNotif: () => void
+  onTestNotif: () => void
 }) {
   const [copied, setCopied] = useState(false)
   const [enabling, setEnabling] = useState(false)
@@ -305,6 +343,18 @@ function SettingsPage({
             )}
           </div>
         )}
+
+        {/* Test Notification — visible once permission is granted */}
+        {notifStatus === 'granted' && (
+          <div className="test-notif-section">
+            <button className="test-notif-btn" onClick={onTestNotif}>
+              🧪 Send Test Notification
+            </button>
+            <p className="settings-hint">
+              Fires a push via the service worker — works on Android, iOS (16.4+ installed PWA) &amp; desktop.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* App Info */}
@@ -316,7 +366,7 @@ function SettingsPage({
         </div>
         <div className="settings-row">
           <span className="settings-label">Version</span>
-          <span className="settings-value">1.0.0</span>
+          <span className="settings-value">{__APP_VERSION__}</span>
         </div>
         <div className="settings-row">
           <span className="settings-label">Project ID</span>
@@ -333,18 +383,28 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [activeNav, setActiveNav]     = useState('Dashboard')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [notifStatus, setNotifStatus] = useState<'idle' | 'granted' | 'denied'>(() => {
-    const saved = localStorage.getItem('notifStatus')
-    if (saved === 'granted' || saved === 'denied') return saved
-    // iOS Safari does not support Notification API — guard it
+    // Always check actual OS permission first — localStorage can be stale
+    // (e.g. user revoked notifications in Android/iOS system settings)
     if (typeof Notification !== 'undefined') {
       if (Notification.permission === 'granted') return 'granted'
       if (Notification.permission === 'denied')  return 'denied'
+      // permission is 'default' → treat as idle regardless of localStorage
+      return 'idle'
     }
+    // Notification API unavailable (older iOS Safari) — fall back to localStorage
+    const saved = localStorage.getItem('notifStatus')
+    if (saved === 'granted' || saved === 'denied') return saved
     return 'idle'
   })
-  const [fcmToken, setFcmToken] = useState<string | null>(
-    localStorage.getItem('fcmToken')
-  )
+  const [fcmToken, setFcmToken] = useState<string | null>(() => {
+    // Only restore token when OS permission is actually granted
+    if (typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
+      localStorage.removeItem('fcmToken')
+      localStorage.removeItem('notifStatus')
+      return null
+    }
+    return localStorage.getItem('fcmToken')
+  })
   const [notifs, setNotifs]           = useState<Notif[]>([
     { id: 1, title: 'New Order Received 🛒', body: 'Order #1042 placed by Emma R.', time: '9:10 AM', read: false },
     { id: 2, title: 'Book Restocked 📚', body: '"Atomic Habits" is back in stock.', time: '8:45 AM', read: false },
@@ -427,6 +487,7 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
       saveToken(token)
       localStorage.setItem('notifStatus', 'granted')
       addNotif('Notifications Enabled! 🔔', 'You will now receive updates from PageTurner.')
+      // Panel stays open so user sees the FCM token appear immediately below
     } else {
       setNotifStatus('denied')
       localStorage.setItem('notifStatus', 'denied')
@@ -434,6 +495,30 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   }
 
   const handleMarkAll = () => setNotifs(prev => prev.map(n => ({ ...n, read: true })))
+
+  const handleTestNotification = async () => {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+      addNotif('Not Available', 'Enable notifications first before sending a test.')
+      return
+    }
+    try {
+      const reg = await navigator.serviceWorker.ready
+      await reg.showNotification('PageTurner Test 🔔', {
+        body: 'Push notifications are working on your device!',
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
+        tag: 'test-notification',
+      })
+      addNotif('Test Sent ✅', 'Check your notification tray!')
+    } catch {
+      
+      new Notification('PageTurner Test 🔔', {
+        body: 'Push notifications are working on your device!',
+        icon: '/icon-192.png',
+      })
+      addNotif('Test Sent ✅', 'Check your notification tray!')
+    }
+  }
 
   const handleLogout = async () => { await logout(); onLogout() }
 
@@ -509,10 +594,11 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
               </button>
 
               {panelOpen && (
-                <NotifPanel
+              <NotifPanel
                   notifs={notifs}
                   status={notifStatus}
                   unread={unread}
+                  fcmToken={fcmToken}
                   onEnable={handleEnableNotifications}
                   onMarkAll={handleMarkAll}
                   onClose={() => setPanelOpen(false)}
@@ -530,6 +616,7 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
             notifStatus={notifStatus}
             fcmToken={fcmToken}
             onEnableNotif={handleEnableNotifications}
+            onTestNotif={handleTestNotification}
           />
         ) : (
           <>
